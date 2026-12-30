@@ -1,0 +1,370 @@
+name: Build jar
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the plugin files
+        run: |
+          mkdir -p src/main/java/me/pinata src/main/resources
+          cat > pom.xml <<'END_OF_FILE'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>me.pinata</groupId>
+            <artifactId>PinataParty</artifactId>
+            <version>1.0</version>
+            <properties>
+              <maven.compiler.release>25</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository><id>papermc</id><url>https://repo.papermc.io/repository/maven-public/</url></repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId><artifactId>paper-api</artifactId>
+                <version>26.3.build.277-stable</version><scope>provided</scope>
+              </dependency>
+            </dependencies>
+          </project>
+          END_OF_FILE
+          cat > src/main/java/me/pinata/PinataParty.java <<'END_OF_FILE'
+          package me.pinata;
+
+          import net.kyori.adventure.bossbar.BossBar;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextColor;
+          import net.kyori.adventure.title.Title;
+          import org.bukkit.*;
+          import org.bukkit.attribute.Attribute;
+          import org.bukkit.attribute.AttributeInstance;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.configuration.InvalidConfigurationException;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.entity.EntityDamageByEntityEvent;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.plugin.java.JavaPlugin;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.*;
+          import java.util.concurrent.ThreadLocalRandom;
+
+          public final class PinataParty extends JavaPlugin implements Listener {
+              private final Map<UUID, Integer> hits = new HashMap<>();
+              private final Map<UUID, Long> lastHit = new HashMap<>();
+              private final BossBar bar = BossBar.bossBar(Component.empty(), 1f, BossBar.Color.PINK, BossBar.Overlay.PROGRESS);
+              private File dataFile;
+              private YamlConfiguration data;   // spawn + cooldown, kept out of config.yml
+              private LivingEntity pinata;
+              private Location home;
+              private int totalHits;
+              private long ticks;
+              private float hue;
+
+              @Override
+              public void onEnable() {
+                  saveDefaultConfig();
+                  dataFile = new File(getDataFolder(), "data.yml");
+                  data = YamlConfiguration.loadConfiguration(dataFile);
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getServer().getScheduler().runTaskTimer(this, this::tick, 20L, 2L);
+              }
+
+              @Override
+              public void onDisable() {
+                  removePinata();
+                  for (Player p : Bukkit.getOnlinePlayers()) p.hideBossBar(bar);
+              }
+
+              private void tick() {
+                  ticks += 2;
+                  hue = (hue + 0.03f) % 1f;
+                  if (pinata != null) {
+                      if (!pinata.isValid()) {           // vanished for some reason: respawn later
+                          removePinata();
+                          return;
+                      }
+                      pinata.customName(rainbow());
+                      bar.name(rainbow().append(Component.text("  " + (maxHits() - totalHits) + " hits left", NamedTextColor.WHITE)));
+                      if (ticks % 20 == 0 && pinata.getLocation().distanceSquared(home) > 100) pinata.teleport(home);
+                  }
+                  if (ticks % 20 != 0) return;
+
+                  Location spawn = data.getLocation("spawn");
+                  if (spawn == null) return;
+                  if (pinata == null) {
+                      long left = data.getLong("next-spawn") - System.currentTimeMillis();
+                      if (left <= 0) {
+                          if (!Bukkit.getOnlinePlayers().isEmpty()) start();
+                      } else {
+                          long s = left / 1000;
+                          bar.name(Component.text(String.format("Next %s in %d:%02d:%02d",
+                                  getConfig().getString("name"), s / 3600, s / 60 % 60, s % 60), NamedTextColor.YELLOW));
+                          bar.progress(clamp((float) left / (getConfig().getLong("cooldown-minutes") * 60_000f)));
+                      }
+                  }
+                  for (Player p : Bukkit.getOnlinePlayers()) p.showBossBar(bar);
+              }
+
+              private Component rainbow() {
+                  String name = getConfig().getString("name", "Maruf");
+                  Component out = Component.empty();
+                  for (int i = 0; i < name.length(); i++) {
+                      out = out.append(Component.text(name.charAt(i),
+                              TextColor.color(net.kyori.adventure.util.HSVLike.hsvLike((hue + i * 0.06f) % 1f, 1f, 1f))));
+                  }
+                  return out;
+              }
+
+              private boolean start() {
+                  Location spawn = data.getLocation("spawn");
+                  if (spawn == null || pinata != null) return false;
+                  EntityType type = mobType(getConfig().getString("mob", "LLAMA"));
+                  if (type == null) type = EntityType.LLAMA;
+                  home = spawn;
+                  home.getChunk().addPluginChunkTicket(this);
+                  pinata = (LivingEntity) home.getWorld().spawnEntity(home, type);
+                  pinata.setPersistent(false);
+                  pinata.setRemoveWhenFarAway(false);
+                  pinata.setCustomNameVisible(true);
+                  hits.clear();
+                  lastHit.clear();
+                  totalHits = 0;
+                  resize(0);
+                  bar.progress(1f);
+
+                  Component msg = rainbow().append(Component.text(String.format(" has spawned at %d, %d, %d! Go hit it!",
+                          home.getBlockX(), home.getBlockY(), home.getBlockZ()), NamedTextColor.YELLOW));
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      p.sendMessage(msg);
+                      p.showTitle(Title.title(rainbow(), Component.text("It's party time!", NamedTextColor.YELLOW)));
+                      p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
+                      p.showBossBar(bar);
+                  }
+                  return true;
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDamage(EntityDamageEvent event) {
+                  if (pinata == null || !event.getEntity().equals(pinata)) return;
+                  event.setCancelled(true);              // health never drops, we count hits instead
+                  if (!(event instanceof EntityDamageByEntityEvent by) || !(by.getDamager() instanceof Player player)) return;
+
+                  long now = System.currentTimeMillis(); // stops autoclickers
+                  if (now - lastHit.getOrDefault(player.getUniqueId(), 0L) < 500) return;
+                  lastHit.put(player.getUniqueId(), now);
+
+                  hits.merge(player.getUniqueId(), 1, Integer::sum);
+                  totalHits++;
+                  World world = pinata.getWorld();
+                  Location at = pinata.getLocation().add(0, 1, 0);
+                  world.spawnParticle(Particle.FIREWORK, at, 20, 0.5, 0.5, 0.5, 0.1);
+                  world.playSound(at, Sound.ENTITY_LLAMA_HURT, 1f, 1.3f);
+
+                  if (totalHits >= maxHits()) {
+                      finish();
+                      return;
+                  }
+                  bar.progress(clamp(1f - (float) totalHits / maxHits()));
+                  int perStage = getConfig().getInt("hits-per-stage", 7);
+                  if (totalHits % perStage == 0) resize(totalHits / perStage);
+              }
+
+              private void finish() {
+                  int needed = getConfig().getInt("hits-needed-for-reward", 2);
+                  hits.forEach((id, count) -> {
+                      Player p = Bukkit.getPlayer(id);
+                      if (p == null || count < needed) return;
+                      giveRewards(p);
+                      p.sendMessage(Component.text("You got a pinata reward!", NamedTextColor.GREEN));
+                  });
+                  pinata.getWorld().spawnParticle(Particle.EXPLOSION, pinata.getLocation(), 5);
+                  removePinata();
+                  startCooldown();
+                  Bukkit.broadcast(Component.text("The pinata popped! See you next party.", NamedTextColor.YELLOW));
+              }
+
+              private void giveRewards(Player p) {
+                  // one random pick from "rewards", higher weight = more common
+                  List<Map<?, ?>> pool = getConfig().getMapList("rewards");
+                  double total = 0;
+                  for (Map<?, ?> r : pool) total += number(r, "weight", 1);
+                  double roll = ThreadLocalRandom.current().nextDouble() * total;
+                  for (Map<?, ?> r : pool) {
+                      roll -= number(r, "weight", 1);
+                      if (roll < 0) {
+                          giveItem(p, r);
+                          break;
+                      }
+                  }
+                  // every bonus reward rolls on its own
+                  for (Map<?, ?> r : getConfig().getMapList("bonus-rewards")) {
+                      if (ThreadLocalRandom.current().nextDouble(100) < number(r, "chance", 0) && giveItem(p, r)) {
+                          Bukkit.broadcast(Component.text(p.getName() + " got a rare bonus: " + r.get("item") + "!", NamedTextColor.GOLD));
+                      }
+                  }
+              }
+
+              private boolean giveItem(Player p, Map<?, ?> r) {
+                  Material m = Material.matchMaterial(String.valueOf(r.get("item")));
+                  int amount = (int) number(r, "amount", 1);
+                  if (m == null || !m.isItem() || m.isAir() || amount < 1) {
+                      getLogger().warning("Bad reward in config.yml: " + r);
+                      return false;
+                  }
+                  while (amount > 0) {                    // split into legal stacks
+                      int n = Math.min(amount, m.getMaxStackSize());
+                      give(p, new ItemStack(m, n));
+                      amount -= n;
+                  }
+                  return true;
+              }
+
+              private static double number(Map<?, ?> map, String key, double fallback) {
+                  return map.get(key) instanceof Number n ? n.doubleValue() : fallback;
+              }
+
+              private void saveData() {
+                  try {
+                      data.save(dataFile);
+                  } catch (IOException e) {
+                      getLogger().warning("Could not save data.yml: " + e.getMessage());
+                  }
+              }
+
+              private void give(Player player, ItemStack item) {
+                  for (ItemStack left : player.getInventory().addItem(item).values()) {
+                      player.getWorld().dropItemNaturally(player.getLocation(), left);
+                  }
+              }
+
+              private void startCooldown() {
+                  data.set("next-spawn",
+                          System.currentTimeMillis() + getConfig().getLong("cooldown-minutes", 120) * 60_000L);
+                  saveData();
+              }
+
+              private void removePinata() {
+                  if (pinata != null) pinata.remove();
+                  if (home != null && home.getWorld() != null) home.getChunk().removePluginChunkTicket(this);
+                  pinata = null;
+              }
+
+              private void resize(int stage) {
+                  List<Double> sizes = getConfig().getDoubleList("sizes");
+                  AttributeInstance scale = pinata.getAttribute(Attribute.SCALE);
+                  if (scale != null && !sizes.isEmpty()) scale.setBaseValue(sizes.get(Math.min(stage, sizes.size() - 1)));
+              }
+
+              private int maxHits() {
+                  return Math.max(1, getConfig().getInt("hits-per-stage", 7) * getConfig().getDoubleList("sizes").size());
+              }
+
+              private static float clamp(float v) {
+                  return Math.max(0f, Math.min(1f, v));
+              }
+
+              private static EntityType mobType(String name) {
+                  try {
+                      EntityType type = EntityType.valueOf(name.toUpperCase(Locale.ROOT));
+                      Class<?> c = type.getEntityClass();
+                      return type.isSpawnable() && c != null && Mob.class.isAssignableFrom(c) ? type : null;
+                  } catch (IllegalArgumentException e) {
+                      return null;
+                  }
+              }
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  String sub = String.join(" ", args).toLowerCase(Locale.ROOT);
+                  if (sub.equals("set spawn") || sub.equals("setspawn")) {
+                      if (!(sender instanceof Player p)) {
+                          sender.sendMessage("Run this in game.");
+                          return true;
+                      }
+                      data.set("spawn", p.getLocation());
+                      saveData();
+                      sender.sendMessage("Pinata spawn set.");
+                  } else if (args.length == 2 && args[0].equalsIgnoreCase("setmob")) {
+                      EntityType type = mobType(args[1]);
+                      if (type == null) {
+                          sender.sendMessage("That mob can't be used.");
+                          return true;
+                      }
+                      reloadConfig();           // keep any manual edits
+                      getConfig().set("mob", type.name());
+                      saveConfig();
+                      sender.sendMessage("Pinata mob set to " + type.name() + " (from the next spawn).");
+                  } else if (sub.equals("start")) {
+                      sender.sendMessage(start() ? "Party started." : "Set the spawn first, or a pinata is already out.");
+                  } else if (sub.equals("stop")) {
+                      removePinata();
+                      startCooldown();
+                      sender.sendMessage("Pinata removed, cooldown started.");
+                  } else if (sub.equals("reload")) {
+                      try {
+                          new YamlConfiguration().load(new File(getDataFolder(), "config.yml"));
+                          reloadConfig();
+                          sender.sendMessage("Config reloaded.");
+                      } catch (IOException | InvalidConfigurationException e) {
+                          sender.sendMessage("config.yml has an error, old settings kept: " + e.getMessage());
+                      }
+                  } else {
+                      return false;
+                  }
+                  return true;
+              }
+          }
+          END_OF_FILE
+          cat > src/main/resources/plugin.yml <<'END_OF_FILE'
+          name: PinataParty
+          version: '1.0'
+          main: me.pinata.PinataParty
+          api-version: '26.3'
+          commands:
+            pinata:
+              description: Pinata party admin command
+              usage: /pinata <set spawn|setmob TYPE|start|stop|reload>
+              permission: pinata.admin
+          permissions:
+            pinata.admin:
+              default: op
+          END_OF_FILE
+          cat > src/main/resources/config.yml <<'END_OF_FILE'
+          name: "Maruf"
+          mob: LLAMA
+          cooldown-minutes: 120
+          hits-per-stage: 7
+          # Size at each stage. Four sizes = it shrinks 3 times, then it is gone.
+          sizes: [2.0, 1.5, 1.0, 0.6]
+          hits-needed-for-reward: 2
+
+          # Each player gets ONE of these. Higher weight = more common.
+          # Item names: DIAMOND, EMERALD_BLOCK, ELYTRA, GOLDEN_APPLE ...
+          rewards:
+            - {item: DIAMOND_BLOCK, amount: 1, weight: 25}
+            - {item: GOLD_BLOCK, amount: 1, weight: 25}
+            - {item: TOTEM_OF_UNDYING, amount: 1, weight: 25}
+            - {item: DIAMOND, amount: 6, weight: 25}
+
+          # Extra rare drops, chance in percent.
+          bonus-rewards:
+            - {item: NETHERITE_INGOT, amount: 1, chance: 1.0}
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: mvn -B package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PinataParty
+          path: target/PinataParty-1.0.jar
